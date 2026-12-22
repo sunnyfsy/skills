@@ -483,8 +483,8 @@ Instructions here.
     expect(result.stdout.replace(/[\s│|]+/g, ' ')).toContain(
       'conflicts with category: Hermes Agent (research/ contains arxiv, polymarket)'
     );
-    expect(result.stdout).toMatch(/symlink → Claude Code\s/);
-    expect(result.stdout).not.toMatch(/(symlink|copy) →.*Hermes Agent/);
+    expect(result.stdout).toMatch(/symlink: Claude Code\s/);
+    expect(result.stdout).not.toMatch(/(symlink|copy):.*Hermes Agent/);
     expect(result.stdout).not.toContain('overwrites:');
     expect(result.stdout).not.toContain('Failed to install');
     expect(result.stderr).toContain('Move or rename the category directory');
@@ -649,9 +649,7 @@ description: A Trae copy JSON test skill
       expect(result.exitCode).toBe(0);
       expect(result.stdout).not.toMatch(/^\s*[◇o]\s+\d+ agents\s*$/m);
       if (names) {
-        expect(result.stdout).toContain(
-          `Detected 2 of ${Object.keys(agents).length} supported agents: ${names}`
-        );
+        expect(result.stdout).toContain(`Detected 2 agents: ${names}`);
       } else {
         expect(result.stdout).not.toContain('supported agents');
         expect(result.stdout).not.toContain('Loading agents');
@@ -1452,7 +1450,7 @@ describe('add command --gitignore', () => {
   });
 });
 
-describe('runAdd missing-ref fragment hint', () => {
+describe('runAdd missing-ref hints', () => {
   const missingRefDetail = 'fatal: Remote branch readme not found in upstream origin';
 
   async function setupRunAdd(detail: string) {
@@ -1557,6 +1555,45 @@ describe('runAdd missing-ref fragment hint', () => {
       );
       expect(logMessage.mock.calls.flat().join(' '), source).not.toContain(
         'URL fragment was treated as a Git ref'
+      );
+    }
+  });
+
+  it('explains how to write a branch with slashes in tree URLs in text and JSON output', async () => {
+    const source = 'https://github.com/acme/skills/tree/feature/foo/skills/x';
+    const { runAdd, logMessage } = await setupRunAdd(missingRefDetail);
+
+    await expect(runAdd([source], { list: true, fullDepth: true })).rejects.toThrow(
+      'process.exit called'
+    );
+    expect(logMessage.mock.calls.flat().join(' ')).toContain('/tree/feature%2Flogin');
+
+    const jsonOutput = vi.spyOn(console, 'log').mockImplementation(() => {});
+    vi.spyOn(console, 'error').mockImplementation(() => {});
+    await expect(runAdd([source], { json: true, yes: true, fullDepth: true })).rejects.toThrow(
+      'process.exit called'
+    );
+    const result = JSON.parse(String(jsonOutput.mock.calls.at(-1)?.[0]));
+    expect(result[0].error).toContain('Remote branch readme not found');
+    expect(result[0].error).toContain('/tree/feature%2Flogin');
+  });
+
+  it('omits the tree URL hint for encoded refs, refs without a path, and other clone errors', async () => {
+    const cases: Array<[string, string]> = [
+      ['https://github.com/acme/skills/tree/feature%2Ffoo/skills', missingRefDetail],
+      ['https://github.com/acme/skills/tree/feature', missingRefDetail],
+      ['https://github.com/acme/skills/tree/feature/foo', 'fatal: Authentication failed'],
+      ['https://github.com/acme/skills/tree/feature/foo', 'remote: Repository not found.'],
+      ['https://github.com/acme/skills/tree/feature/foo', 'fatal: unable to access: network error'],
+    ];
+
+    for (const [source, detail] of cases) {
+      const { runAdd, logMessage } = await setupRunAdd(detail);
+      await expect(runAdd([source], { list: true, fullDepth: true })).rejects.toThrow(
+        'process.exit called'
+      );
+      expect(logMessage.mock.calls.flat().join(' '), `${source} ${detail}`).not.toContain(
+        '%2Flogin'
       );
     }
   });

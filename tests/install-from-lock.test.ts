@@ -1,15 +1,19 @@
+import { execFileSync } from 'child_process';
 import {
   existsSync,
   lstatSync,
   mkdirSync,
   readFileSync,
+  renameSync,
   rmSync,
   symlinkSync,
   writeFileSync,
 } from 'fs';
 import { tmpdir } from 'os';
 import { join } from 'path';
+import { pathToFileURL } from 'url';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { runAdd } from '../src/commands/add/add.ts';
 import { runInstallFromLock } from '../src/commands/install.ts';
 import * as localLock from '../src/lock/local.ts';
 import { computeSkillFolderHash } from '../src/lock/local.ts';
@@ -190,6 +194,172 @@ describe('install', () => {
       expect(result.stdout).toContain('1 skill already installed');
       expect(linkOf('.claude').isSymbolicLink()).toBe(true);
     });
+
+    describe('with --copy', () => {
+      const lockPath = () => join(testDir, 'skills-lock.json');
+      const lockedMode = () =>
+        JSON.parse(readFileSync(lockPath(), 'utf-8')).skills.alpha.installMode;
+      const copy = (...args: string[]) => restore(['--copy', '-a', 'claude-code', ...args]);
+
+      it('copies restored skills without mutating the lock', async () => {
+        const before = await writeMatchingLock();
+        const result = copy();
+
+        expect(result.exitCode).toBe(0);
+        expect(result.stdout).toContain('Copying to Claude Code');
+        expect(linkOf('.claude').isDirectory()).toBe(true);
+        expect(installed('alpha')).toBe(true);
+        expect(lockedMode()).toBeUndefined();
+        expect(readFileSync(lockPath(), 'utf-8')).toBe(before);
+      });
+
+      it('replaces links of already installed skills with copies without mutating the lock', () => {
+        expect(restore(['-a', 'claude-code']).exitCode).toBe(0);
+        expect(linkOf('.claude').isSymbolicLink()).toBe(true);
+        const before = readFileSync(lockPath(), 'utf-8');
+
+        const result = copy();
+
+        expect(result.exitCode).toBe(0);
+        expect(result.stdout).toContain('1 skill already installed');
+        expect(linkOf('.claude').isDirectory()).toBe(true);
+        expect(existsSync(join(testDir, '.claude', 'skills', 'alpha', 'SKILL.md'))).toBe(true);
+        expect(installed('alpha')).toBe(true);
+        expect(readFileSync(lockPath(), 'utf-8')).toBe(before);
+        expect(lockedMode()).toBeUndefined();
+      });
+
+      it('honors --copy > config.mode > locked installMode without mutating the lock', async () => {
+        const before = await writeMatchingLock();
+        const configPath = join(testDir, 'skills.config.yaml');
+
+        writeFileSync(configPath, 'mode: copy\n');
+        const fromConfig = restore(['-a', 'claude-code']);
+        expect(fromConfig.exitCode).toBe(0);
+        expect(fromConfig.stdout).toContain('Copying to Claude Code');
+        expect(linkOf('.claude').isDirectory()).toBe(true);
+        expect(readFileSync(lockPath(), 'utf-8')).toBe(before);
+
+        // config.mode: symlink overrides locked installMode: copy without erasing it from the lock.
+        const locked = JSON.parse(before);
+        locked.skills.alpha.installMode = 'copy';
+        writeFileSync(lockPath(), JSON.stringify(locked));
+        writeFileSync(configPath, 'mode: symlink\n');
+        rmSync(join(testDir, '.claude'), { recursive: true, force: true });
+
+        expect(restore(['-a', 'claude-code', '--force']).exitCode).toBe(0);
+        expect(linkOf('.claude').isSymbolicLink()).toBe(true);
+        expect(lockedMode()).toBe('copy');
+
+        // --copy overrides config.mode: symlink without mutating the lock.
+        delete locked.skills.alpha.installMode;
+        writeFileSync(lockPath(), JSON.stringify(locked));
+        expect(copy().exitCode).toBe(0);
+        expect(linkOf('.claude').isDirectory()).toBe(true);
+        expect(lockedMode()).toBeUndefined();
+      });
+
+      it('leaves a frozen lock untouched', () => {
+        expect(restore(['-a', 'claude-code']).exitCode).toBe(0);
+        const before = readFileSync(lockPath(), 'utf-8');
+
+        for (const args of [[], ['--force']]) {
+          rmSync(join(testDir, '.claude'), { recursive: true, force: true });
+          expect(copy('--frozen-lockfile', ...args).exitCode).toBe(0);
+          expect(linkOf('.claude').isDirectory()).toBe(true);
+          expect(readFileSync(lockPath(), 'utf-8')).toBe(before);
+        }
+      });
+
+      it('changes nothing with --dry-run', () => {
+        expect(restore(['-a', 'claude-code']).exitCode).toBe(0);
+        const before = readFileSync(lockPath(), 'utf-8');
+
+        expect(copy('--dry-run').stdout).toContain('Would copy to Claude Code');
+        expect(copy('--dry-run', '--force').stdout).toContain('(copy)');
+        expect(linkOf('.claude').isSymbolicLink()).toBe(true);
+        expect(readFileSync(lockPath(), 'utf-8')).toBe(before);
+      });
+
+      it('keeps links that do not point at the shared copy', () => {
+        expect(restore().exitCode).toBe(0);
+        writeSkill(join(testDir, 'own', 'alpha'), 'alpha');
+        mkdirSync(join(testDir, '.claude', 'skills'), { recursive: true });
+        symlinkSync(join(testDir, 'own', 'alpha'), join(testDir, '.claude', 'skills', 'alpha'));
+
+        expect(copy().exitCode).toBe(0);
+        expect(linkOf('.claude').isSymbolicLink()).toBe(true);
+      });
+
+      it('keeps the shared copy when the agent directory links to it', () => {
+        expect(restore().exitCode).toBe(0);
+        const shared = join(testDir, '.agents', 'skills', 'alpha');
+        renameSync(shared, join(testDir, 'authored'));
+        symlinkSync(join(testDir, 'authored'), shared);
+        mkdirSync(join(testDir, '.claude'), { recursive: true });
+        symlinkSync(join(testDir, '.agents', 'skills'), join(testDir, '.claude', 'skills'));
+
+        expect(copy().exitCode).toBe(0);
+        expect(linkOf('.agents').isSymbolicLink()).toBe(true);
+        expect(installed('alpha')).toBe(true);
+      });
+
+      it('copies node_modules skills through sync', () => {
+        const packageDir = join(testDir, 'node_modules', 'my-lib');
+        writeSkill(join(packageDir, 'skills', 'alpha'), 'alpha');
+        writeFileSync(
+          join(packageDir, 'package.json'),
+          JSON.stringify({ name: 'my-lib', version: '1.0.0' })
+        );
+        writeFileSync(
+          join(testDir, 'package.json'),
+          JSON.stringify({ dependencies: { 'my-lib': '1.0.0' } })
+        );
+        const entry = { source: 'my-lib', sourceType: 'node_modules', computedHash: 'x' };
+        writeFileSync(lockPath(), JSON.stringify({ version: 2, skills: { alpha: entry } }));
+
+        expect(restore(['-a', 'claude-code']).exitCode).toBe(0);
+        expect(linkOf('.claude').isSymbolicLink()).toBe(true);
+
+        expect(copy().exitCode).toBe(0);
+        expect(linkOf('.claude').isDirectory()).toBe(true);
+        expect(linkOf('.agents').isDirectory()).toBe(true);
+      });
+
+      it('copies unlocked package.json sources that sync installs', () => {
+        const source = join(testDir, 'remote');
+        writeSkill(join(source, 'skills', 'alpha'), 'alpha');
+        const git = (...args: string[]) =>
+          execFileSync('git', ['-c', 'user.name=t', '-c', 'user.email=t@t', ...args], {
+            cwd: source,
+          });
+        git('init', '-q', '-b', 'main');
+        git('add', '.');
+        git('commit', '-qm', 'init');
+        writeFileSync(
+          join(home, '.gitconfig'),
+          `[url "${pathToFileURL(source).href}"]\n\tinsteadOf = https://github.com/acme/skills.git\n`
+        );
+
+        const packageDir = join(testDir, 'node_modules', 'my-lib');
+        writeSkill(join(packageDir, 'skills', 'packaged'), 'packaged');
+        writeFileSync(
+          join(packageDir, 'package.json'),
+          JSON.stringify({ name: 'my-lib', version: '1.0.0' })
+        );
+        writeFileSync(
+          join(testDir, 'package.json'),
+          JSON.stringify({ dependencies: { 'my-lib': '1.0.0' }, skills: ['acme/skills'] })
+        );
+        const entry = { source: 'my-lib', sourceType: 'node_modules', computedHash: 'x' };
+        writeFileSync(lockPath(), JSON.stringify({ version: 2, skills: { packaged: entry } }));
+
+        expect(copy().exitCode).toBe(0);
+        expect(installed('alpha')).toBe(true);
+        expect(linkOf('.claude').isDirectory()).toBe(true);
+        expect(lockedMode()).toBeUndefined();
+      });
+    });
   });
 
   it('skips security audit checks completely when restoring GitHub skills from skills-lock.json', async () => {
@@ -264,6 +434,7 @@ describe('install', () => {
     afterEach(() => {
       process.chdir(origCwd);
       process.exitCode = origExitCode;
+      vi.unstubAllEnvs();
       vi.restoreAllMocks();
     });
 
@@ -503,6 +674,62 @@ describe('install', () => {
       const lock = JSON.parse(readFileSync(join(testDir, 'skills-lock.json'), 'utf-8'));
       expect(lock.skills.alpha.computedHash).toMatch(/^[a-f0-9]{64}$/);
       expect(lock.skills.removed.computedHash).toBe('old');
+    });
+
+    it('checks frozen well-known files before replacing a renamed skill or linking agents', async () => {
+      vi.stubEnv('DISABLE_TELEMETRY', '1');
+      const site = 'https://example.com';
+      const base = site + '/.well-known/skills';
+      let body = 'v1';
+      let reference = 'original';
+      vi.spyOn(globalThis, 'fetch').mockImplementation(async (url) => {
+        switch (String(url)) {
+          case base + '/index.json':
+            return Response.json({
+              skills: [{ name: 'alpha', description: 'demo', files: ['SKILL.md', 'refs/a.txt'] }],
+            });
+          case base + '/alpha/SKILL.md':
+            return new Response(`---\nname: alpha\ndescription: demo\n---\n${body}\n`);
+          case base + '/alpha/refs/a.txt':
+            return new Response(reference);
+          default:
+            return new Response(null, { status: 404 });
+        }
+      });
+
+      await runAdd([site], { agent: ['universal'], yes: true, rename: 'alias' });
+      const lock = join(testDir, 'skills-lock.json');
+      const before = readFileSync(lock);
+      const dir = join(testDir, '.agents', 'skills', 'alias');
+      const file = join(dir, 'SKILL.md');
+      const locked = readFileSync(file, 'utf-8');
+      const args = ['-a', 'claude-code', '--frozen-lockfile'];
+
+      writeFileSync(file, 'my notes');
+      body = 'v2';
+      await runInstallFromLock(args);
+      expect(process.exitCode).toBe(1);
+      expect(readFileSync(file, 'utf-8')).toBe('my notes');
+      expect(existsSync(join(testDir, '.claude'))).toBe(false);
+      expect(readFileSync(lock)).toEqual(before);
+
+      process.exitCode = undefined;
+      rmSync(dir, { recursive: true });
+      body = 'v1';
+      reference = 'changed';
+      await runInstallFromLock([...args, '--force']);
+      expect(process.exitCode).toBe(1);
+      expect(existsSync(dir)).toBe(false);
+      expect(existsSync(join(testDir, '.claude'))).toBe(false);
+      expect(readFileSync(lock)).toEqual(before);
+
+      process.exitCode = undefined;
+      reference = 'original';
+      await runInstallFromLock(args);
+      expect(process.exitCode).toBeUndefined();
+      expect(readFileSync(file, 'utf-8')).toBe(locked);
+      expect(readFileSync(join(dir, 'refs/a.txt'), 'utf-8')).toBe(reference);
+      expect(readFileSync(lock)).toEqual(before);
     });
 
     it('binds locked-path restores to their lock key when upstream frontmatter name changes to another installed skill', async () => {
